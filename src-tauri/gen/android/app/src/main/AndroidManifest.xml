@@ -37,11 +37,16 @@
             </intent-filter>
         </activity>
 
-        <!-- Reminders scheduled with Android; see Reminders.kt. -->
-        <receiver android:name=".ReminderReceiver" android:exported="false" />
+        <!-- Reminders scheduled with Android; see Reminders.kt. Firing and ringing run in their own
+             ":alarm" process, which never loads Rust or the webview, so the app's process closing
+             does not stop a ringing alarm. Only the main process writes the reminder files:
+             ReminderActionReceiver stays there and records Stop and Snooze. -->
+        <receiver android:name=".ReminderReceiver" android:exported="false" android:process=":alarm" />
         <receiver android:name=".ReminderActionReceiver" android:exported="false" />
-        <service android:name=".AlarmService" android:exported="false" android:foregroundServiceType="systemExempted" />
+        <service android:name=".AlarmService" android:exported="false" android:foregroundServiceType="systemExempted"
+            android:process=":alarm" />
         <activity android:name=".AlarmActivity" android:exported="false" android:showWhenLocked="true" android:turnScreenOn="true"
+            android:process=":alarm"
             android:excludeFromRecents="true" android:launchMode="singleInstance" android:taskAffinity=""
             android:theme="@style/Theme.nothingtodo" />
         <!-- Background sync every 15 minutes or so; see BackgroundSync.kt. -->

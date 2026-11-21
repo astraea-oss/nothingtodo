@@ -14,6 +14,7 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,6 +23,7 @@ import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -44,15 +46,20 @@ fun clock(at: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault()).for
  * starts this foreground service, which loops the default alarm sound on the alarm stream,
  * vibrates and shows [AlarmActivity] full screen. Stop records a Complete (a one-off alarm is
  * done, a repeating one moves on) and Snooze re-arms it after the entry's snooze length, through the same
- * action log as notification buttons. Unanswered, it stops after 10 minutes and leaves a
- * notification behind. A quiet alarm vibrates without sound.
+ * action log as notification buttons. It has no time limit. A quiet alarm vibrates without sound.
+ *
+ * The service and screen run in the ":alarm" process (AndroidManifest.xml), so the app's own
+ * process closing does not silence them. That process never writes the reminder files: an
+ * answer is handed to [ReminderActionReceiver] in the main process, which records it.
  */
 class AlarmService : Service() {
   companion object {
+    private const val TAG = "NothingToDoAlarm"
     private const val CHANNEL = "alarms"
+    // Reminder IDs start at 1, so the ringing notification never replaces a reminder's own.
+    private const val NOTIFICATION_ID = -1
     const val STOP = "uk.co.astraeaoss.nothingtodo.ALARM_STOP"
     const val SNOOZE = "uk.co.astraeaoss.nothingtodo.ALARM_SNOOZE"
-    private const val LIMIT_MILLIS = 10 * 60 * 1000L
 
     /** The alarm ringing now, for the alarm screen. */
     @Volatile var ringing: Reminders.Reminder? = null
@@ -61,25 +68,30 @@ class AlarmService : Service() {
       ContextCompat.startForegroundService(context, reminder.putInto(Intent(context, AlarmService::class.java)))
     }
 
-    fun send(context: Context, action: String) {
-      context.startService(Intent(context, AlarmService::class.java).setAction(action))
+    /** Stop or Snooze [reminder]; ignored unless it is still the alarm ringing. */
+    fun send(context: Context, action: String, reminder: Reminders.Reminder) {
+      context.startService(control(context, action, reminder))
     }
+
+    // Android matches PendingIntents without their extras, so the data URI keeps each
+    // occurrence's buttons apart: an old Stop can't pick up a later alarm's details.
+    private fun control(context: Context, action: String, reminder: Reminders.Reminder): Intent = reminder.putInto(
+      Intent(context, AlarmService::class.java).setAction(action).setData(Uri.parse("nothingtodo-alarm:${reminder.id}/${reminder.at}"))
+    )
   }
 
   private var player: MediaPlayer? = null
   private var vibrator: Vibrator? = null
-  private val handler = Handler(Looper.getMainLooper())
-  private val timeout = Runnable { giveUp() }
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     when (intent?.action) {
-      STOP -> finish(Reminders.ACTION_COMPLETE)
-      SNOOZE -> finish(Reminders.ACTION_SNOOZE)
+      STOP -> answer(intent, Reminders.ACTION_COMPLETE, startId)
+      SNOOZE -> answer(intent, Reminders.ACTION_SNOOZE, startId)
       else -> {
         val reminder = intent?.let { Reminders.Reminder.fromIntent(it) }
-        if (reminder == null) stopSelf() else ring(reminder)
+        if (reminder == null) stopSelfResult(startId) else ring(reminder)
       }
     }
     return START_NOT_STICKY
@@ -94,11 +106,9 @@ class AlarmService : Service() {
       // For apps holding USE_EXACT_ALARM that continue an alarm in the background.
       ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED
     } else 0
-    ServiceCompat.startForeground(this, reminder.id, notification(reminder), type)
+    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(reminder), type)
     if (!reminder.quiet) startSound()
     startVibration()
-    handler.removeCallbacks(timeout)
-    handler.postDelayed(timeout, LIMIT_MILLIS)
     startActivity(Intent(this, AlarmActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
   }
 
@@ -116,7 +126,7 @@ class AlarmService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
     fun action(name: String) = PendingIntent.getService(
-      this, name.hashCode(), Intent(this, AlarmService::class.java).setAction(name), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      this, reminder.id, control(this, name, reminder), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
     )
     // Without the full-screen permission (Android 14+ may withhold it) this shows as a heads-up
     // notification instead, and the alarm still rings.
@@ -135,19 +145,23 @@ class AlarmService : Service() {
   }
 
   private fun startSound() {
-    val uri = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM)
-      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-      ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+    val created = MediaPlayer()
     player = try {
-      MediaPlayer().apply {
+      val uri = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+      created.apply {
         setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
         setDataSource(this@AlarmService, uri)
         isLooping = true
         prepare()
         start()
       }
-    } catch (_: Exception) {
-      null // No playable sound: the vibration and screen still alert.
+    } catch (e: Exception) {
+      // No playable sound: the vibration and screen still alert.
+      Log.w(TAG, "Alarm sound could not start", e)
+      created.release()
+      null
     }
   }
 
@@ -173,25 +187,25 @@ class AlarmService : Service() {
     vibrator = null
   }
 
-  private fun finish(action: String) {
-    val reminder = ringing
-    if (reminder != null) Reminders.record(this, reminder, action)
-    end()
-  }
-
-  /** Nobody answered: stop ringing and leave a normal notification. */
-  private fun giveUp() {
-    ringing?.let { Reminders.show(this, it.copy(ring = false).putInto(Intent())) }
-    end()
-  }
-
-  private fun end() {
-    handler.removeCallbacks(timeout)
+  /**
+   * Stop or Snooze. Only a press for the occurrence ringing now counts; one meant for an alarm
+   * that has since been replaced is ignored, and this one keeps ringing.
+   */
+  private fun answer(intent: Intent, action: String, startId: Int) {
+    val current = ringing
+    if (current == null) {
+      // Late, with nothing ringing. An alarm starting meanwhile has a newer startId and stays.
+      stopSelfResult(startId)
+      return
+    }
+    val pressed = Reminders.Reminder.fromIntent(intent)
+    if (pressed == null || pressed.id != current.id || pressed.at != current.at) return
+    sendBroadcast(current.putInto(Intent(this, ReminderActionReceiver::class.java).setAction(action)))
     stopSound()
     ringing = null
     AlarmActivity.current?.finish()
     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-    stopSelf()
+    stopSelfResult(startId)
   }
 
   override fun onDestroy() {
@@ -207,6 +221,8 @@ class AlarmActivity : ComponentActivity() {
     private const val HOLD_MILLIS = 900L
   }
 
+  private val hold = Handler(Looper.getMainLooper())
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     current = this
@@ -218,6 +234,19 @@ class AlarmActivity : ComponentActivity() {
       window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
     }
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    render()
+  }
+
+  // A second alarm taking over while this screen is up.
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    render()
+  }
+
+  private fun render() {
+    // A hold begun on the previous alarm must not carry over.
+    hold.removeCallbacksAndMessages(null)
     val reminder = AlarmService.ringing
     if (reminder == null) {
       finish()
@@ -227,6 +256,7 @@ class AlarmActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    hold.removeCallbacksAndMessages(null)
     if (current == this) current = null
     super.onDestroy()
   }
@@ -270,9 +300,9 @@ class AlarmActivity : ComponentActivity() {
     root.addView(text(clock(reminder.at), 64f, true).apply { setPadding(0, dp(8), 0, dp(8)) })
     root.addView(text(reminder.title, 22f, false))
     root.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+    // Both buttons answer the alarm drawn here, never a later one.
     val stop = pill("HOLD TO STOP", true)
-    val hold = Handler(Looper.getMainLooper())
-    val done = Runnable { AlarmService.send(this, AlarmService.STOP) }
+    val done = Runnable { AlarmService.send(this, AlarmService.STOP, reminder) }
     stop.setOnTouchListener { view, event ->
       when (event.action) {
         MotionEvent.ACTION_DOWN -> { (view as TextView).text = "HOLD…"; hold.postDelayed(done, HOLD_MILLIS) }
@@ -281,7 +311,7 @@ class AlarmActivity : ComponentActivity() {
       true
     }
     val snooze = pill("SNOOZE ${reminder.snooze} MIN", false)
-    snooze.setOnClickListener { AlarmService.send(this, AlarmService.SNOOZE) }
+    snooze.setOnClickListener { AlarmService.send(this, AlarmService.SNOOZE, reminder) }
     val full = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
     root.addView(stop, full)
     root.addView(snooze, LinearLayout.LayoutParams(full).apply { topMargin = dp(12) })
