@@ -148,6 +148,25 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = '', text 
   if (text) element.textContent = text;
   return element;
 }
+// A row's title: the name truncates, the tags after it never do, so a tag stays readable on a
+// narrow window however long the name is.
+function titleCell(className: string, text: string, tags: HTMLElement[] = []) {
+  const cell = el('span', className);
+  cell.append(el('span', 'tx', text));
+  if (tags.length) {
+    const box = el('span', 'tags');
+    box.append(...tags);
+    cell.append(box);
+  }
+  return cell;
+}
+// The missed count: a small red number, spelled out for screen readers and on hover.
+function missedTag(count: number) {
+  const tag = el('span', 'tag missed', String(count));
+  tag.title = `${count} missed`;
+  tag.setAttribute('aria-label', `${count} missed`);
+  return tag;
+}
 function pill(label: string, action: () => Promise<void> | void, className = '') {
   const element = el('button', `pill ${className}`, label);
   element.type = 'button';
@@ -552,10 +571,11 @@ function row(id: string, record: TaskRecord, now: number, showDay = false) {
   const markedDay = markerDay(record);
   const time = marker && markedDay !== null ? (showDay ? shortDay(markedDay) : 'all day')
     : due === null ? '—' : clock(due);
-  const title = el('span', `t${done ? ' done' : ''}`, task?.title ?? (readOnly ? 'From a newer app version' : 'Deleted on this device'));
-  if (alarm && !done) title.append(el('span', 'tag', 'rings'));
+  const tags: HTMLElement[] = [];
+  if (alarm && !done) tags.push(el('span', 'tag', 'rings'));
   const missed = behind[id]?.missed.length ?? 0;
-  if (missed && !done) title.append(el('span', 'tag missed', `missed ${missed}`));
+  if (missed && !done) tags.push(missedTag(missed));
+  const title = titleCell(`t${done ? ' done' : ''}`, task?.title ?? (readOnly ? 'From a newer app version' : 'Deleted on this device'), tags);
   // Sync glyphs: synced is silent, pending a ring, conflict a red dot.
   const sy = el('span', record.conflict ? 'sy c' : record.dirty && sync.connected ? 'sy p' : 'sy');
   const tm = el('span', `tm${marker ? ' ad' : ''}${late ? ' red' : done ? ' dim' : ''}`);
@@ -583,9 +603,7 @@ function armedRow(id: string, record: TaskRecord, at: number, now: number, showD
     event.stopPropagation();
     void run(async () => { await invoke('complete_occurrence', { id, at }); await refresh(); });
   });
-  const title = el('span', 't', task.title);
-  if (task.kind === 'alarm') title.append(el('span', 'tag', 'rings'));
-  title.append(el('span', 'tag', 'armed'));
+  const title = titleCell('t', task.title, [...task.kind === 'alarm' ? [el('span', 'tag', 'rings')] : [], el('span', 'tag', 'armed')]);
   const tm = el('span', `tm${marker ? ' ad' : ''}`);
   if (showDay && !marker) tm.append(el('span', 'd', shortDay(at)));
   tm.append(document.createTextNode(marker ? (showDay ? shortDay(at) : 'all day') : clock(at)));
@@ -732,7 +750,7 @@ function render() {
   const newRow = (marker: boolean) => {
     const line = el('div', 'gt-row new');
     line.append(el('span', `tm red${marker ? ' ad' : ''}`, marker ? 'all day' : clock(target!)), el('span', `node r${marker ? ' mk' : ''}`),
-      el('span', 't', parsed.title), el('span', 'n red', 'new'), el('span'));
+      titleCell('t', parsed.title), el('span', 'n red', 'new'), el('span'));
     gutter.append(line);
   };
   // Markers first, then timed rows in order.
