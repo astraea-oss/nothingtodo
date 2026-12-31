@@ -810,7 +810,8 @@ function render() {
   scrollTo = null;
   const goalBand = goal !== null ? gutter.querySelector<HTMLElement>(`.gt-band[data-day="${goal}"]`) : null;
   jumping = true;
-  gutter.scrollTop = goalBand ? goalBand.offsetTop : keep;
+  // Going to today opens at the top, so overdue and anything needing attention stay in view above it.
+  gutter.scrollTop = goal === today && first === today ? 0 : goalBand ? goalBand.offsetTop : keep;
   requestAnimationFrame(() => { jumping = false; });
 }
 // Set while the timeline scrolls itself, so the header keeps the day that was picked.
@@ -836,8 +837,10 @@ gutter.addEventListener('scroll', () => {
 // Picking a day scrolls the timeline to it; days before the start extend it backwards.
 function goToDay(day: number) {
   selectedDay = day;
+  // Back on today the timeline starts today again; open tasks from earlier days wait in Overdue.
   if (day < listStart) listStart = day;
-  else if (day >= startOfDay(Date.now())) listStart = Math.min(listStart, startOfDay(Date.now()));
+  else if (day === startOfDay(Date.now())) listStart = day;
+  else if (day > startOfDay(Date.now())) listStart = Math.min(listStart, startOfDay(Date.now()));
   expanded = null;
   scrollTo = day;
   render();
